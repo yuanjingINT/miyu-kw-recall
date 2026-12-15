@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""关键词撤回：群里的消息命中关键词时，以群管身份直接撤回。
+
+规则（都能在包的设置里改）：
+- 命中关键词：立刻 delete_msg 撤回这条。
+- 连带窗口 thread_seconds 秒：违规消息前后这段时间里，这个人自己的消息、机器人的消息
+  （同一次对话）一并撤回；窗口后面的对机器人消息在到达时也撤。
+- 警告：撤回后在群里 @ 违规者发一条，写着第几次。
+- 满 mute_after 次：set_group_ban 禁言 mute_seconds 秒，计数清零。
+
+取消息：只读打开 im 的记录库 ~/.miyu/var/lib/im/records.db，按 id 增量扫。
+撤回、警告、禁言：经总线调 im 的 chat.action（能力 packages.call）。
+协议：JSON-RPC 2.0，一行一条，走 stdin/stdout（核心拉起的扩展）。
+"""
+import json
+import os
+import sqlite3
+import sys
+import threading
+import time
+
+VERSION = "0.1.0"
+PKG = "kw-recall"
+STATE_DIR = os.environ.get("MIYU_STATE_DIR") or "/tmp/kw-recall-state"
+os.makedirs(STATE_DIR, exist_ok=True)
+MIYU_HOME = os.path.expanduser(os.environ.get("MIYU_HOME") or "~/.miyu")
+DB_PATH = os.environ.get("KW_RECALL_DB") or os.path.join(MIYU_HOME, "var/lib/im/records.db")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+
+# 出厂值；设置页改过的盖它（键带前缀 kw-recall.）。
+DEFAULTS = {
+    "enabled": True,
+    "groups": ["994368752"],
+    "keywords": ["他妈的", "滚出来", "死人", "代打"],
+    "skip_people": ["1471048379"],
+    "thread_seconds": 120,
+    "warn": True,
+    "mute_after": 3,
+    "mute_seconds": 600,
+}
+SETTINGS = {}
+
+STATE = {
+    "last_id": None,     # 扫到哪一条了
+    "strikes": {},       # "群:人" -> 次数
+    "chain": {},         # 群 -> {"user","until"} 正在连带撤回的那段对话
+    "keep": [],          # 自己发的警告消息，别被连带撤掉
+    "recent": [],        # 最近的动作，最多 50 条
+}
+_STATE_LOCK = threading.Lock()
+
+# ---- 发的这一头 ------------------------------------------------------------
+_send_lock = threading.Lock()
+_seq = 0
+_replies = {}
+_reply_cond = threading.Condition()
+
+
+def send(obj):
+    with _send_lock:
+        try:
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError):
+            os._exit(0)
+
+
+def nid(prefix="e"):
+    global _seq
+    _seq += 1
+    return "%s%d" % (prefix, _seq)
+
+
+def log(line):
+    sys.stderr.write(time.strftime("%H:%M:%S ") + line + "\n")
+    sys.stderr.flush()
+
+
+def cfg(key):
+    return SETTINGS.get(PKG + "." + key, DEFAULTS.get(key))
+
+
+def call_core(method, params, timeout=20):
+    """向核心发一条请求并等回应；交回 (result, error)。"""
+    cid = nid("c")
+    with _reply_cond:
+        send({"jsonrpc": "2.0", "id": cid, "method": method, "params": params})
+        deadline = time.monotonic() + timeout
+        while cid not in _replies:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None, {"message": "timeout"}
+            _reply_cond.wait(left)
+        m = _replies.pop(cid)
+    if "error" in m:
+        return None, m["error"]
+    return m.get("result"), None
+
+
+def bus_action(action, params, platform="qq"):
+    result, err = call_core("bus.call", {
+        "name": "chat", "method": "action",
+        "params": {"action": action, "params": params, "platform": platform},
+    })
+    if err:
+        return None, err
+    return result, None
+
+
+# ---- 状态 ------------------------------------------------------------------
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for key in STATE:
+                if key in data:
+                    STATE[key] = data[key]
+    except (OSError, ValueError):
+        pass
+
+
+def save_state():
+    with _STATE_LOCK:
+        data = {k: STATE[k] for k in STATE}
+        data["recent"] = STATE["recent"][-50:]
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, STATE_FILE)
+    except OSError as exc:
+        log("state not saved: %r" % (exc,))
+
+
+def note(kind, gid, uid, name, text, extra=None):
+    item = {"at": now_ms(), "kind": kind, "group": gid, "user": uid,
+            "name": name or "", "text": (text or "")[:80]}
+    if extra:
+        item.update(extra)
+    STATE["recent"].append(item)
+    log("%s group=%s user=%s text=%s" % (kind, gid, uid, (text or "")[:40]))
+
+
+# ---- 记录库 -----------------------------------------------------------------
+def fetch_after(last_id):
+    """交回 (行, None)；last_id 是 None 时只交回当前最大 id。"""
+    con = sqlite3.connect("file:%s?mode=ro" % DB_PATH, uri=True, timeout=5)
+    con.row_factory = sqlite3.Row
+    try:
+        if last_id is None:
+            row = con.execute("SELECT COALESCE(MAX(id), 0) AS m FROM messages").fetchone()
+            return [], int(row["m"])
+        rows = con.execute(
+            "SELECT id, venue, msg, sender, name, text, at, recalled_at, mine, mentions "
+            "FROM messages WHERE id > ? ORDER BY id ASC LIMIT 300",
+            (int(last_id),)).fetchall()
+        return rows, None
+    finally:
+        con.close()
+
+
+def thread_rows(venue, lo, hi, sender, bot, skip_msg):
+    """同一次对话里的消息：机器人发的，或者这个人 @ 机器人发的。"""
+    con = sqlite3.connect("file:%s?mode=ro" % DB_PATH, uri=True, timeout=5)
+    con.row_factory = sqlite3.Row
+    try:
+        return con.execute(
+            "SELECT msg FROM messages WHERE venue = ? AND at >= ? AND at <= ? "
+            "AND recalled_at IS NULL AND ((sender = ? AND mentions LIKE ?) OR mine = 1) "
+            "AND msg != ?",
+            (venue, int(lo), int(hi), sender, "%" + str(bot) + "%", str(skip_msg))).fetchall()
+    finally:
+        con.close()
+
+
+# ---- 动作 -------------------------------------------------------------------
+def recall(gid, bot, msg, why, platform="qq"):
+    result, err = bus_action("delete_msg", {"message_id": int(msg)}, platform)
+    ok = err is None and (not isinstance(result, dict) or result.get("status") == "ok")
+    if not ok:
+        log("recall failed msg=%s why=%s err=%s" % (msg, why, err or result))
+    return ok
+
+
+def mute(gid, uid, platform="qq"):
+    seconds = int(cfg("mute_seconds") or 600)
+    result, err = bus_action("set_group_ban", {
+        "group_id": int(gid), "user_id": int(uid), "duration": seconds}, platform)
+    ok = err is None and (not isinstance(result, dict) or result.get("status") == "ok")
+    if ok:
+        note("mute", gid, uid, "", "禁言 %d 秒" % seconds)
+    else:
+        log("mute failed gid=%s uid=%s err=%s" % (gid, uid, err or result))
+    return ok
+
+
+def warn(gid, uid, name, line, platform="qq"):
+    message = [
+        {"type": "at", "data": {"qq": str(uid)}},
+        {"type": "text", "data": {"text": " " + line}},
+    ]
+    result, err = bus_action("send_group_msg", {
+        "group_id": int(gid), "message": message}, platform)
+    if err:
+        log("warn failed gid=%s uid=%s err=%s" % (gid, uid, err))
+        return
+    data = result.get("data") if isinstance(result, dict) else None
+    mid = data.get("message_id") if isinstance(data, dict) else None
+    if mid is not None:
+        STATE["keep"].append(str(mid))
+        STATE["keep"] = STATE["keep"][-100:]
+    note("warn", gid, uid, name, line)
+
+
+# ---- 一条一条过 --------------------------------------------------------------
+def split_venue(venue):
+    parts = (venue or "").split(":")
+    if len(parts) >= 4 and parts[2] == "group":
+        return parts[0], parts[1], parts[3]
+    return None, None, None
+
+
+def handle_row(row):
+    platform, bot, gid = split_venue(row["venue"])
+    if not gid:
+        return
+    groups = [str(g).strip() for g in (cfg("groups") or []) if str(g).strip()]
+    if gid not in groups:
+        return
+    if row["recalled_at"]:
+        return
+    msg = str(row["msg"] or "")
+    if msg in STATE["keep"]:
+        return
+    sender = row["sender"] or ""
+    uid = sender.split(":", 1)[1] if ":" in sender else sender
+    mine = bool(row["mine"])
+    text = row["text"] or ""
+    name = row["name"] or ""
+    at = int(row["at"] or 0)
+
+    chain = STATE.setdefault("chain", {})
+    current = chain.get(gid)
+    if current and at > current.get("until", 0):
+        chain.pop(gid, None)
+        current = None
+
+    # 关键词（先算次数）
+    skip = [str(x).replace("qq:", "") for x in (cfg("skip_people") or [])]
+    words = [str(w).lower() for w in (cfg("keywords") or []) if str(w).strip()]
+    if (not mine) and uid not in skip and text and any(w in text.lower() for w in words):
+        strike(gid, bot, uid, name, text, msg, at, platform)
+        return
+
+    # 连带：同一段对话里，机器人的回复，加上违规者 @ 机器人的话
+    if not current:
+        return
+    if mine:
+        if recall(gid, bot, msg, "thread", platform):
+            note("thread", gid, uid, name, text)
+        return
+    if uid == current["user"]:
+        if ("qq:" + bot) in (row["mentions"] or ""):
+            if recall(gid, bot, msg, "thread", platform):
+                note("thread", gid, uid, name, text)
+        return
+    # 别人插话，这一段到此为止
+    chain.pop(gid, None)
+
+
+def strike(gid, bot, uid, name, text, msg, at, platform):
+    if recall(gid, bot, msg, "keyword", platform):
+        note("recall", gid, uid, name, text)
+
+    # 连带：前后 thread_seconds 秒，这个人自己和机器人的消息
+    secs = int(cfg("thread_seconds") or 0)
+    if secs > 0:
+        venue = "%s:%s:group:%s" % (platform, bot, gid)
+        lo, hi = at - secs * 1000, at + secs * 1000
+        try:
+            for row in thread_rows(venue, lo, at, "qq:" + uid, bot, msg):
+                if recall(gid, bot, row["msg"], "thread", platform):
+                    note("thread", gid, uid, name, str(row["msg"]))
+        except sqlite3.Error as exc:
+            log("thread query failed: %r" % (exc,))
+        STATE.setdefault("chain", {})[gid] = {"user": uid, "until": hi}
+
+    key = gid + ":" + uid
+    n = int(STATE["strikes"].get(key, 0)) + 1
+    STATE["strikes"][key] = n
+    mute_after = max(1, int(cfg("mute_after") or 3))
+
+    if n >= mute_after:
+        if mute(gid, uid, platform):
+            STATE["strikes"][key] = 0
+            if cfg("warn") is not False:
+                warn(gid, uid, name,
+                     "第 %d 次违规，禁言 %d 分钟" % (n, int(cfg("mute_seconds") or 600) // 60),
+                     platform)
+        elif cfg("warn") is not False:
+            warn(gid, uid, name, "第 %d 次违规，消息已撤回；禁言没成功" % n, platform)
+    elif cfg("warn") is not False:
+        warn(gid, uid, name,
+             "第 %d 次违规，消息已撤回；满 %d 次禁言" % (n, mute_after), platform)
+
+
+# ---- 扫的那一头 --------------------------------------------------------------
+def scan_loop():
+    if STATE["last_id"] is None:
+        try:
+            _, top = fetch_after(None)
+            STATE["last_id"] = top
+            save_state()
+        except sqlite3.Error as exc:
+            log("records not read: %r" % (exc,))
+    while True:
+        try:
+            if cfg("enabled") is False:
+                _, top = fetch_after(None)
+                if top is not None:
+                    STATE["last_id"] = top
+                time.sleep(1.0)
+                continue
+            rows, _ = fetch_after(STATE["last_id"])
+            if not rows:
+                time.sleep(1.2)
+                continue
+            for row in rows:
+                try:
+                    handle_row(row)
+                except Exception as exc:  # noqa: BLE001
+                    log("handle failed id=%s %r" % (row["id"], exc))
+                STATE["last_id"] = int(row["id"])
+            save_state()
+        except sqlite3.Error as exc:
+            log("records not read: %r" % (exc,))
+            time.sleep(3)
+        except Exception as exc:  # noqa: BLE001
+            log("scan failed: %r" % (exc,))
+            time.sleep(3)
+
+
+# ---- 主循环 -----------------------------------------------------------------
+def dispatch(m):
+    rid = m.get("id")
+    meth = m.get("method")
+    params = m.get("params") or {}
+    if rid == "hello":
+        if "error" in m:
+            log("hello refused: %s" % json.dumps(m.get("error"), ensure_ascii=False))
+            os._exit(1)
+        result = m.get("result") or {}
+        config = result.get("config")
+        if isinstance(config, dict):
+            SETTINGS.update(config)
+        log("start groups=%s keywords=%s enabled=%s warn=%s mute_after=%s mute_seconds=%s thread=%s skip=%s"
+            % (cfg("groups"), cfg("keywords"), cfg("enabled"), cfg("warn"),
+               cfg("mute_after"), cfg("mute_seconds"), cfg("thread_seconds"), cfg("skip_people")))
+        try:
+            info, err = bus_action("get_login_info", {})
+            log("bus check: %s" % json.dumps(info if err is None else err, ensure_ascii=False)[:160])
+        except Exception as exc:  # noqa: BLE001
+            log("bus check failed: %r" % (exc,))
+        threading.Thread(target=scan_loop, daemon=True).start()
+        return
+    if meth == "extension.config":
+        keys = params.get("keys") or {}
+        if isinstance(keys, dict):
+            for k, v in keys.items():
+                if v is None:
+                    SETTINGS.pop(k, None)
+                else:
+                    SETTINGS[k] = v
+        return
+    if meth == "widget.watch":
+        return
+    if meth == "method.call" or meth == "tool.call":
+        send({"jsonrpc": "2.0", "id": rid,
+              "error": {"code": -32601, "message": "no such method here"}})
+        return
+
+
+def serve():
+    load_state()
+    send({"jsonrpc": "2.0", "id": "hello", "method": "hello",
+          "params": {"protocol": [1, 1], "head": {"kind": PKG, "version": VERSION}}})
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        rid = m.get("id")
+        if rid == "hello":
+            threading.Thread(target=dispatch, args=(m,), daemon=True).start()
+            continue
+        if rid is not None and ("result" in m or "error" in m) and not m.get("method"):
+            with _reply_cond:
+                _replies[rid] = m
+                _reply_cond.notify_all()
+            continue
+        threading.Thread(target=dispatch, args=(m,), daemon=True).start()
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    try:
+        serve()
+    except Exception:  # noqa: BLE001
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        raise SystemExit(1)

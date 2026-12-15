@@ -1,0 +1,91 @@
+[package]
+protocol = [1, 1]
+version = "0.1.0"
+miyu = "2026.12.0"
+name = { zh = "关键词撤回", en = "Keyword recall" }
+summary = { zh = "群里消息命中关键词，群管直接撤回（不经判官、不走模型）", en = "Group admin recalls any message that hits a keyword, without the judge or a model" }
+author = "yuanjingINT"
+license = "MIT"
+icon = "eraser"
+
+[depends]
+packages = ["im"]
+
+[command]
+name = "kw-recall"
+program = "miyu-kw-recall"
+about = { zh = "关键词撤回", en = "Keyword recall" }
+
+[process]
+args = ["serve"]
+start = "always"
+# packages.call：经总线调 im 的 chat.action（delete_msg 撤回消息）
+capabilities = ["packages.call"]
+
+[settings.enabled]
+type = "bool"
+default = true
+applies = "now"
+name = { zh = "开启关键词撤回", en = "Keyword recall on" }
+description = { zh = "开启后，下列群里的消息一旦命中关键词，立即以群管身份撤回。", en = "When on, any message in the listed groups that hits a keyword is recalled right away as the group admin." }
+
+[settings.groups]
+type = "list"
+element = "text"
+max = 32
+default = ["994368752"]
+applies = "now"
+name = { zh = "生效的群", en = "Groups" }
+description = { zh = "QQ 群号，一行一个。机器人在这些群里得是管理员才撤得掉。", en = "QQ group numbers, one per line. The bot must be an admin in the group to recall." }
+
+[settings.keywords]
+type = "list"
+element = "text"
+max = 128
+default = ["他妈的", "滚出来", "死人", "代打"]
+applies = "now"
+name = { zh = "关键词", en = "Keywords" }
+description = { zh = "消息正文里出现任意一个词（子串；英文不分大小写）就撤回。", en = "A message containing any of these words (substring, ASCII case-insensitive) is recalled." }
+
+[settings.skip_people]
+type = "list"
+element = "text"
+max = 32
+default = ["1471048379"]
+applies = "now"
+name = { zh = "豁免的人", en = "People spared" }
+description = { zh = "QQ 号，一行一个。这些人发的话不撤回（群主和管理员）。", en = "QQ numbers, one per line. Messages from these people are never recalled." }
+
+[settings.thread_seconds]
+type = "int"
+min = 0
+max = 3600
+default = 120
+applies = "now"
+name = { zh = "连带撤回的窗口（秒）", en = "Companion recall window (seconds)" }
+description = { zh = "违规消息前后这么多秒内，这个人自己和机器人的消息一并撤回（同一次对话）。0 是不连带。", en = "Messages by the offender and by the bot within this many seconds around the hit are recalled too (the same exchange). 0 turns it off." }
+
+[settings.warn]
+type = "bool"
+default = true
+applies = "now"
+name = { zh = "撤回后在群里警告", en = "Warn in the group after recalling" }
+description = { zh = "开启后，每次撤回会在群里 @ 违规者发一条警告，写着第几次。", en = "When on, after each recall a short warning @-mentions the offender in the group, with the strike count." }
+
+[settings.mute_after]
+type = "int"
+min = 1
+max = 100
+default = 3
+applies = "now"
+name = { zh = "满几次禁言", en = "Strikes before a mute" }
+description = { zh = "同一个群同一个人第几次违规时禁言，禁言后计数清零。", en = "How many strikes by the same person in the same group before they are muted; the count resets after a mute." }
+
+[settings.mute_seconds]
+type = "int"
+min = 60
+max = 2592000
+default = 600
+applies = "now"
+name = { zh = "禁言时长（秒）", en = "Mute length (seconds)" }
+description = { zh = "满次数后禁言多少秒，默认 600（10 分钟）。", en = "How long the mute lasts once the strikes are reached; 600 (10 minutes) by default." }
