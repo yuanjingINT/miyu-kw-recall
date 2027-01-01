@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 
-VERSION = "0.1.1"
+VERSION = "0.1.0"
 PKG = "kw-recall"
 STATE_DIR = os.environ.get("MIYU_STATE_DIR") or "/tmp/kw-recall-state"
 os.makedirs(STATE_DIR, exist_ok=True)
@@ -30,9 +30,9 @@ STATE_FILE = os.path.join(STATE_DIR, "state.json")
 # 出厂值；设置页改过的盖它（键带前缀 kw-recall.）。
 DEFAULTS = {
     "enabled": True,
-    "groups": ["994368752"],
+    "groups": ["123456789"],
     "keywords": ["他妈的", "滚出来", "死人", "代打"],
-    "skip_people": ["1471048379"],
+    "skip_people": ["234567890"],
     "thread_seconds": 120,
     "warn": True,
     "mute_after": 3,

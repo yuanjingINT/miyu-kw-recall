@@ -33,7 +33,7 @@ description = { zh = "开启后，下列群里的消息一旦命中关键词，�
 type = "list"
 element = "text"
 max = 32
-default = ["994368752"]
+default = ["123456789"]
 applies = "now"
 name = { zh = "生效的群", en = "Groups" }
 description = { zh = "QQ 群号，一行一个。机器人在这些群里得是管理员才撤得掉。", en = "QQ group numbers, one per line. The bot must be an admin in the group to recall." }
@@ -51,7 +51,7 @@ description = { zh = "消息正文里出现任意一个词（子串；英文不�
 type = "list"
 element = "text"
 max = 32
-default = ["1471048379"]
+default = ["234567890"]
 applies = "now"
 name = { zh = "豁免的人", en = "People spared" }
 description = { zh = "QQ 号，一行一个。这些人发的话不撤回（群主和管理员）。", en = "QQ numbers, one per line. Messages from these people are never recalled." }
