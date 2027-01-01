@@ -1,6 +1,6 @@
 [package]
 protocol = [1, 1]
-version = "0.1.0"
+version = "0.1.1"
 miyu = "2026.12.0"
 name = { zh = "关键词撤回", en = "Keyword recall" }
 summary = { zh = "群里消息命中关键词，群管直接撤回（不经判官、不走模型）", en = "Group admin recalls any message that hits a keyword, without the judge or a model" }

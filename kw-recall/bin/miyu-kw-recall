@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 PKG = "kw-recall"
 STATE_DIR = os.environ.get("MIYU_STATE_DIR") or "/tmp/kw-recall-state"
 os.makedirs(STATE_DIR, exist_ok=True)
