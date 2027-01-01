@@ -49,6 +49,52 @@ STATE = {
 }
 _STATE_LOCK = threading.Lock()
 
+# 机器人在不在管理里：动手前先查，查不到角色就当有（交给撤回失败的兜底）。
+BOT_UID = None
+ADMIN_CHECK_SECONDS = 3600
+_admin_lock = threading.Lock()
+_admin_cache = {}  # "平台:群" -> (是不是管理, 查的时间)
+
+
+def extract_uid(result):
+    """从 get_login_info 的回应里拈机器自己的 QQ 号。"""
+    if not isinstance(result, dict):
+        return None
+    for src in (result, result.get("data")):
+        if isinstance(src, dict):
+            for key in ("user_id", "userId"):
+                if src.get(key) is not None:
+                    return str(src[key])
+    return None
+
+
+def is_admin(gid, platform="qq"):
+    """机器人在不在群里是管理（或群主）；结果缓存一小时。"""
+    uid = BOT_UID
+    if not uid:
+        return True
+    key = platform + ":" + gid
+    now = time.time()
+    with _admin_lock:
+        hit = _admin_cache.get(key)
+        if hit and now - hit[1] < ADMIN_CHECK_SECONDS:
+            return hit[0]
+    result, err = bus_action("get_group_member_info",
+                             {"group_id": int(gid), "user_id": int(uid)}, platform)
+    ok = None
+    if err is None and isinstance(result, dict):
+        data = result.get("data") if isinstance(result.get("data"), dict) else result
+        role = str(data.get("role") or "")
+        if role:
+            ok = role in ("owner", "admin")
+    if ok is None:
+        log("admin check failed gid=%s err=%s" % (gid, err or result))
+        return True
+    with _admin_lock:
+        _admin_cache[key] = (ok, now)
+    log("admin check gid=%s admin=%s" % (gid, ok))
+    return ok
+
 # ---- 发的这一头 ------------------------------------------------------------
 _send_lock = threading.Lock()
 _seq = 0
@@ -254,6 +300,9 @@ def handle_row(row):
     skip = [str(x).replace("qq:", "") for x in (cfg("skip_people") or [])]
     words = [str(w).lower() for w in (cfg("keywords") or []) if str(w).strip()]
     if (not mine) and uid not in skip and text and any(w in text.lower() for w in words):
+        if not is_admin(gid, platform):
+            log("skip: bot is not group admin, gid=%s user=%s" % (gid, uid))
+            return
         strike(gid, bot, uid, name, text, msg, at, platform)
         return
 
@@ -274,8 +323,13 @@ def handle_row(row):
 
 
 def strike(gid, bot, uid, name, text, msg, at, platform):
-    if recall(gid, bot, msg, "keyword", platform):
-        note("recall", gid, uid, name, text)
+    if not recall(gid, bot, msg, "keyword", platform):
+        # 撤不回（最常见：机器人在群里不是管理员）就整条跳过：
+        # 不计次、不连带、不发警告，免得没有管理员权限时也发“消息已撤回”。
+        log("strike skipped: recall failed, likely not group admin gid=%s uid=%s msg=%s"
+            % (gid, uid, msg))
+        return
+    note("recall", gid, uid, name, text)
 
     # 连带：前后 thread_seconds 秒，这个人自己和机器人的消息
     secs = int(cfg("thread_seconds") or 0)
@@ -363,6 +417,12 @@ def dispatch(m):
                cfg("mute_after"), cfg("mute_seconds"), cfg("thread_seconds"), cfg("skip_people")))
         try:
             info, err = bus_action("get_login_info", {})
+            if err is None:
+                uid = extract_uid(info)
+                if uid:
+                    global BOT_UID
+                    BOT_UID = uid
+                    log("bot uid: %s" % uid)
             log("bus check: %s" % json.dumps(info if err is None else err, ensure_ascii=False)[:160])
         except Exception as exc:  # noqa: BLE001
             log("bus check failed: %r" % (exc,))
